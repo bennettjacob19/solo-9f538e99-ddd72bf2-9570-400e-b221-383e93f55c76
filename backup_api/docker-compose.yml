@@ -1,0 +1,56 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: backup-db
+    environment:
+      POSTGRES_USER: backup
+      POSTGRES_PASSWORD: backup
+      POSTGRES_DB: appdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 容器首次初始化（数据卷为空）时自动执行，建样例库
+      - ./sql/01_sample_schema.sql:/docker-entrypoint-initdb.d/01_sample_schema.sql:ro
+      - ./sql/02_seed_data.sql:/docker-entrypoint-initdb.d/02_seed_data.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backup -d appdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    container_name: backup-api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PG_DSN: "postgresql://backup:backup@db:5432/appdb"
+      BACKUP_DIR: "/data/backups"
+      # 单表断线后的补读窗口（秒），需求固定 30 秒
+      RETRY_WINDOW_SECONDS: "30"
+      # 导出 COPY 每批读取的行数
+      COPY_ITERSIZE: "2000"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data/backups
+
+  # 真实 PG 集成测试：docker compose --profile test run --rm api-test
+  api-test:
+    profiles: ["test"]
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PG_DSN: "postgresql://backup:backup@db:5432/appdb"
+      BACKUP_DIR: "/tmp/backups"
+      RETRY_WINDOW_SECONDS: "30"
+    entrypoint: ["python", "-m", "unittest", "tests.test_integration_pg", "-v"]
+    volumes:
+      - ./tests:/app/tests:ro
+
+volumes:
+  pgdata:
