@@ -35,6 +35,12 @@ class PgBackend:
         self.copy_itersize = copy_itersize
         # snapshot_id -> 持有快照的连接
         self._holders: dict[str, psycopg.AsyncConnection] = {}
+        # job_id -> 该作业全部读表（导出）连接；处置时按作业整组取消回收
+        self._export_conns: dict[str, set[psycopg.AsyncConnection]] = {}
+
+    def register_job(self, job_id: str) -> None:
+        """管理器建单时登记：为该作业准备读表连接台账。"""
+        self._export_conns.setdefault(job_id, set())
 
     async def _connect(self) -> psycopg.AsyncConnection:
         # 业务库可能有空闲连接限制；保持小参数、显式 TCP keepalive
@@ -112,6 +118,9 @@ class PgBackend:
             raise SnapshotInvalidError("job 没有有效快照")
 
         conn = await self._connect()
+        # 登记到作业台账：快照失效处置时按作业整组取消（含 COPY 等待数据的连接）
+        bucket = self._export_conns.setdefault(job.job_id, set())
+        bucket.add(conn)
         rows = 0
         size = 0
         try:
@@ -181,10 +190,45 @@ class PgBackend:
                 await conn.rollback()
             finally:
                 await conn.close()
+        finally:
+            # 无论成功/失败/被取消，连接离开台账，防止泄漏
+            self._export_conns.get(job.job_id, set()).discard(conn)
 
         # HEADER 占一行，数据行数 = 换行数 - 1（COPY CSV 每行结尾都有换行）
         data_rows = max(0, rows - 1)
         return ExportResult(rows=data_rows, size_bytes=size)
+
+    async def cancel_export_connections(self, job_id: str) -> None:
+        """取消并回收该作业全部读表连接（快照失效处置时调用）。
+
+        对每个连接 pg_terminate_backend 再硬关 socket：
+          - 正在 COPY 等数据的连接会立即收到 QueryCanceled/连接中断而退出；
+          - SET TRANSACTION SNAPSHOT 阶段的连接同样中止；
+          - 独立 admin 连接执行终止，不影响其他作业与业务写入。
+        幂等：空台账、已关闭连接都安全。
+        """
+        conns = list(self._export_conns.get(job_id, set()))
+        if not conns:
+            return
+        admin = await self._connect()
+        try:
+            async with admin.cursor() as cur:
+                for conn in conns:
+                    pid = getattr(conn, "pgconn", None)
+                    backend_pid = getattr(pid, "pid", None)
+                    if backend_pid is not None and not conn.closed:
+                        try:
+                            await cur.execute(
+                                "SELECT pg_terminate_backend(%s)", (backend_pid,)
+                            )
+                        except psycopg.Error:
+                            logger.debug("terminate export backend %s failed",
+                                         backend_pid, exc_info=True)
+        finally:
+            await admin.close()
+        for conn in conns:
+            await _hard_close(conn)
+            self._export_conns.get(job_id, set()).discard(conn)
 
     async def terminate_holder(self, job: BackupJob) -> None:
         """kill_snapshot 的真实实现：pg_terminate_backend 干掉 holder。"""

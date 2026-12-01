@@ -139,6 +139,38 @@ class PgIntegrationCase(unittest.TestCase):
         with self.assertRaises(SnapshotInvalidError):
             await self.mgr.retry_table(job.job_id, "details")
 
+    @async_test
+    async def test_pg_kill_snapshot_during_copy_stops_and_cleans(self):
+        """两表 COPY 进行中（未断线）时 kill 快照：
+
+        - 整单 FAILED，kill 返回时读表连接已全部取消回收、快照已释放；
+        - 作业目录不残留未发布 CSV / .partial；
+        - 另起一个新作业仍可正常成功，证明其他备份不受影响。
+        """
+        import os as _os
+        job = await self.mgr.create_job()
+        # 给 COPY 一点时间真正进入流式读取
+        await asyncio.sleep(0.2)
+        await self.mgr.kill_snapshot(job.job_id)
+
+        self.assertIs(job.status, JobStatus.FAILED)
+        self.assertTrue(job.snapshot_dead)
+        # 处置返回后该作业无在读表连接
+        self.assertEqual(self.backend._export_conns.get(job.job_id, set()), set())
+        # holder 已释放，快照 id 不再可复用
+        self.assertNotIn(job.snapshot_id, self.backend._holders)
+        # 无残片/未发布文件
+        job_dir = _os.path.join(self.tmp, job.job_id)
+        if _os.path.isdir(job_dir):
+            self.assertEqual(_os.listdir(job_dir), [])
+
+        # 新作业照常成功（隔离性）
+        other = await self.mgr.create_job()
+        await _wait_done(other, 30)
+        self.assertIs(other.status, JobStatus.SUCCEEDED)
+        with zipfile.ZipFile(self.mgr.zip_path_if_ready(other.job_id)) as zf:
+            self.assertEqual(sorted(zf.namelist()), ["details.csv", "orders.csv"])
+
 
 async def _wait_table(job, name, status, timeout):
     import time

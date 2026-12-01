@@ -76,5 +76,51 @@ curl -fsS -X POST "$BASE/jobs/$JOB2/kill-snapshot" | python -m json.tool
 curl -s -o /dev/null -w "失效后补读 http_status=%{http_code}（预期 409）\n" \
   -X POST "$BASE/jobs/$JOB2/retry" \
   -H 'Content-Type: application/json' -d '{"table": "details"}'
+curl -s -o /dev/null -w "失效后下载 http_status=%{http_code}（预期 409）\n" \
+  "$BASE/jobs/$JOB2/download"
+
+say "9. 读表 COPY 进行中 kill-snapshot：返回即收尾，无残片、连接已回收"
+JOB3=$(curl -fsS -X POST "$BASE/backups" \
+  -H 'Content-Type: application/json' -d '{}' \
+  | python -c 'import sys,json;print(json.load(sys.stdin)["job_id"])')
+# 不等待，立刻在 COPY 流式读取期间触发失效
+curl -fsS -X POST "$BASE/jobs/$JOB3/kill-snapshot" \
+  | python -c 'import sys,json;d=json.load(sys.stdin);assert d["status"]=="FAILED",d;print("status=FAILED，处置接口返回即已收尾")'
+curl -s -o /dev/null -w "读表中失效后下载 http_status=%{http_code}（预期 409）\n" \
+  "$BASE/jobs/$JOB3/download"
+python - "$JOB3" <<'PY'
+import os, sys
+job = sys.argv[1]
+d = f"/data/backups/{job}"
+if os.path.isdir(d):
+    leftover = os.listdir(d)
+    assert leftover == [], f"作业目录残留未发布文件：{leftover}"
+print("作业目录无 CSV/残片/ZIP 残留")
+PY
+
+say "10. 成功作业收到迟到的失效回报：不改判、ZIP 仍可下载"
+JOB4=$(curl -fsS -X POST "$BASE/backups" \
+  -H 'Content-Type: application/json' -d '{}' \
+  | python -c 'import sys,json;print(json.load(sys.stdin)["job_id"])')
+python - "$BASE" "$JOB4" <<'PY'
+import json, sys, time, urllib.request
+base, job = sys.argv[1], sys.argv[2]
+for _ in range(100):
+    with urllib.request.urlopen(f"{base}/jobs/{job}") as r:
+        d = json.load(r)
+    if d["status"] == "SUCCEEDED":
+        break
+    time.sleep(0.3)
+else:
+    raise SystemExit("作业未成功")
+# 成功后再调 kill-snapshot（迟到的失效回报），必须是 no-op
+req = urllib.request.Request(f"{base}/jobs/{job}/kill-snapshot", method="POST")
+with urllib.request.urlopen(req) as r:
+    after = json.load(r)
+assert after["status"] == "SUCCEEDED", after
+print("迟到失效回报未改判，status 仍为 SUCCEEDED")
+urllib.request.urlretrieve(f"{base}/jobs/{job}/download", "/tmp/backup_late.zip")
+print("ZIP 下载照常可用")
+PY
 
 say "ALL SMOKE CHECKS PASSED"

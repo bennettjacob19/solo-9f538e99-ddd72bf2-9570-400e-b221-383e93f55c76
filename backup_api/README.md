@@ -38,9 +38,12 @@ POST /backups
 | 已导好的发布单不重读 | `TableState.DONE` 的表在重试路径直接幂等返回，每表独立尝试锁，互不影响 |
 | 30 秒补读窗口 | 断线时刻 `failed_at` 记 `monotonic` 时间；后台巡检协程 + 重试入口双重校验窗口（`RETRY_WINDOW_SECONDS=30`） |
 | 单独重试失败表、沿用原快照 | `POST /jobs/{id}/retry` 只重跑指定表，导出连接仍 `SET TRANSACTION SNAPSHOT` 原 id |
-| 快照失效 → 整单失败并释放快照 | holder 被 `pg_terminate_backend` 终止后置 `snapshot_dead`，重试返回 409，作业 FAILED 并 ROLLBACK 释放 |
-| 窗口到期未导齐 → 整单失败 | 巡检协程到期自动 FAILED；到期后重试返回 410 |
-| 两份 CSV 齐备才开放 ZIP | `zip_path_if_ready` 门禁，未齐备下载返回 409；齐备时自动打包 |
+| 快照失效 → 整单失败并释放快照 | holder 被 `pg_terminate_backend` 终止后走统一处置 `_dispose_failed_job`：状态先翻终态 → 取消并回收本单全部读表连接（含 COPY 等数据）→ 等在途导出退出 → 释放快照 → 清未发布 CSV/残片；重试返回 409 |
+| 迟到结果不得改判/落盘 | 终态（SUCCEEDED/FAILED）后任何晚到的导出成功或失败回报都被丢弃：不改状态、不改名落盘、不留新文件 |
+| 成功后迟到失效回报无效 | 两份 CSV 齐备（SUCCEEDED）后再收到失效回报不改判、不删 ZIP，打包与下载照常；对已终态作业调 kill 是幂等 no-op |
+| 处置隔离 | 连接台账、状态锁、处置锁均按作业隔离；处置一个作业不影响其他备份，业务库写入全程照常 |
+| 窗口到期未导齐 → 整单失败 | 巡检协程到期自动走统一处置；到期后重试返回 410 |
+| 两份 CSV 齐备才开放 ZIP | `zip_path_if_ready` 门禁，非 SUCCEEDED/未齐备下载返回 409；齐备时自动打包 |
 | 可查表状态、模拟断线 | `/jobs`、`/jobs/{id}`、`/tables`；`simulate-disconnect`（批次间隙硬关连接）、`kill-snapshot` |
 
 ### 断线模拟的真实度
@@ -109,10 +112,15 @@ docker compose up --build -d
 
 ### 流程 D：快照失效 / 窗口到期
 
-- 快照失效：`POST /jobs/{job_id}/kill-snapshot` → 整单 `FAILED`，
-  此后 retry 返回 **409**，快照已释放
-- 窗口到期：流程 B 断线后等待 30 秒不补读 → 巡检自动置 `FAILED`，
-  此后 retry 返回 **410 Gone**
+- 快照失效：`POST /jobs/{job_id}/kill-snapshot` → 整单 `FAILED`。接口**返回前**完成：
+  终止 holder、取消并回收本单全部读表连接（COPY 正在等数据也会被唤醒中止）、
+  等待在途导出退出、释放快照、删除未发布 CSV 与 `.partial` 残片。
+  此后 retry 返回 **409**、download 返回 **409**，目录里不留残片。
+- 读表进行中失效同样适用：无需先断线，任意时刻 kill 都会打断在跑的 COPY。
+- 成功作业的迟到失效回报：作业已 `SUCCEEDED` 后再 kill 是幂等 no-op，
+  状态不改判、ZIP 与两份 CSV 不受影响、下载照常。
+- 窗口到期：流程 B 断线后等待 30 秒不补读 → 巡检自动走同一处置置 `FAILED`，
+  此后 retry 返回 **410 Gone**。
 
 ## 四、接口一览
 
@@ -137,9 +145,11 @@ docker compose up --build -d
 python3 -m unittest tests.test_core -v
 ```
 
-9 个用例：同快照并行 + ZIP 门禁、断线补读不重读已完成表、窗口到期失败、
+14 个用例：同快照并行 + ZIP 门禁、断线补读不重读已完成表、窗口到期失败、
 快照失效拒绝补读、并发写入对快照不可见、ZIP 未齐备拒绝下载、
-重试幂等与参数校验、窗口内反复断线后恢复、导出进行中动态挂断线。
+重试幂等与参数校验、窗口内反复断线后恢复、导出进行中动态挂断线，以及快照失效处置回归：
+COPY 等数据时失效的连接回收与残片清理、晚到成功/失败结果不改判不落盘、
+SUCCEEDED 后迟到失效回报无效、处置的作业间隔离与业务写入照常。
 
 ### 真实 PostgreSQL 集成测试
 
@@ -157,17 +167,20 @@ docker compose exec api sh tests/smoke.sh
 
 **已在当前环境实测通过（离线，纯标准库）：**
 
-- 9 项核心逻辑自测全部通过，覆盖并行性（导出时间区间重叠断言）、
-  同快照复用、断线补读、窗口到期、快照失效、ZIP 门禁、并发写入快照隔离
-- 全部模块 `py_compile` 编译通过；Dockerfile / compose / SQL 静态核对
+- 14 项核心逻辑自测全部通过（含 5 项快照失效处置回归），覆盖并行性
+  （导出时间区间重叠断言）、同快照复用、断线补读、窗口到期、快照失效、
+  ZIP 门禁、并发写入快照隔离，以及读表中失效的连接回收/残片清理、
+  晚到结果不改判、成功后迟到失效回报无效、作业间隔离
+- 全部模块 `py_compile` 编译通过；Dockerfile / compose / SQL 静态核对；
+  测试套件连续 5 轮重复执行无抖动
 
 **当前环境限制（无 docker、无 PostgreSQL 服务端、无 pip、无外网），
 以下只能在有 Docker 的验收环境补测，代码与脚本已就绪：**
 
 - 真实 PG 的 `pg_export_snapshot` / `SET TRANSACTION SNAPSHOT` 行为
-  （`tests/test_integration_pg.py`）
-- psycopg3 真实 COPY 流、硬关 socket 的断线语义
-- FastAPI 全链路 HTTP 状态码（`tests/smoke.sh`）
+  （`tests/test_integration_pg.py`，含 COPY 进行中 kill 的连接回收用例）
+- psycopg3 真实 COPY 流、`pg_terminate_backend` 打断等待中 COPY 的语义
+- FastAPI 全链路 HTTP 状态码（`tests/smoke.sh`，含读表中失效、成功后迟到回报）
 - 容器镜像构建与 compose 编排
 
 **已知取舍 / 后续可增强：**

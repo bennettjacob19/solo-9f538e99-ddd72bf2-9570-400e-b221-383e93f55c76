@@ -171,7 +171,7 @@ async def simulate_disconnect(job_id: str, req: DisconnectRequest):
 
 
 @app.post("/jobs/{job_id}/kill-snapshot", tags=["故障注入"],
-          summary="模拟快照失效（终止 holder 连接，整单应失败并释放快照）")
+          summary="模拟快照失效：终止 holder 并完成整单处置（取消读表连接、释放快照、清残片）")
 async def kill_snapshot(job_id: str):
     mgr = _require_manager()
     try:
